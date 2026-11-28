@@ -6,6 +6,7 @@ script a test starts as a subprocess (`patch = ["subprocess"]` in
 pyproject.toml).
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -51,3 +52,23 @@ class TestGitHostProcess:
     def test_bad_option_exits_2(self, tmp_path):
         result = run(tmp_path, "--frobnicate")
         assert result.returncode == 2
+
+    def test_check_from_a_workspace(self, tmp_path, make_source):
+        src = make_source("repo-a")
+        src.write(".vendored/pkg/tool-a/git-host.requires.json", {
+            "format": 1, "tool": "tool-a", "requires": [
+                {"fact": "ci.schedules_enabled", "is": True,
+                 "why": "the tool runs on a schedule"}]}).commit()
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / "git-host.json").write_text(json.dumps({
+            "format": 1, "repositories": {"repo-a": {"url": src.url}},
+            "requirements": [".vendored/pkg/*/git-host.requires.json"],
+            "policy": []}))
+        result = run(ws, "check", "--json", GIT_HOST_TOKEN="tok_SECRET_x")
+        assert result.returncode == 3, result.stderr
+        data = json.loads(result.stdout)
+        [r] = data["repositories"][0]["results"]
+        assert r["outcome"] == "unknown"
+        assert r["reason"] == f"no host adapter for {src.url}"
+        assert "tok_SECRET_x" not in result.stdout + result.stderr

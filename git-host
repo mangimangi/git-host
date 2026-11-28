@@ -10,8 +10,15 @@ git CLI only.
 """
 
 import argparse
+import fnmatch
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -439,6 +446,492 @@ def load_policy(path, text=None):
                   source=source, path=path)
 
 
+# ── Host facts: the adapter interface ───────────────────────────────────────
+#
+# An adapter reads one platform's host. It is a mapping fact -> function: one
+# function per fact of the vocabulary, each called as fn(repository, scope)
+# (scope: the pattern, the secret's name, or None) and returning the fact's
+# value in the vocabulary's neutral form, or Unknown(reason). An adapter
+# fetches a fact and hands it over; it decides nothing. ADAPTERS maps a host
+# name (as found in a repository's URL) to its adapter; the platform-specific
+# code lives only in the host adapter section below.
+
+TOKEN_ENV = "GIT_HOST_TOKEN"
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """A fact that could not be read, and why."""
+    reason: str
+
+
+ADAPTERS = {}
+
+SCP_RE = re.compile(r"^(?:[^@/]+@)?([^:/]+):(?!//)")
+
+
+def url_host(url):
+    """The host named by a repository URL (https://, ssh://, git://, or
+    scp-style user@host:path), lowercased; None for a local path or a
+    file:// URL."""
+    if "://" in url:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme.lower() == "file":
+            return None
+        return parts.hostname or None
+    match = SCP_RE.match(url)
+    if match and not os.path.exists(url):
+        return match.group(1).lower()
+    return None
+
+
+def adapter_for(url):
+    """The adapter for a repository URL, or Unknown naming why there is
+    none."""
+    host = url_host(url)
+    if host is None:
+        return Unknown(f"no host adapter for {url}")
+    adapter = ADAPTERS.get(host)
+    if adapter is None:
+        return Unknown(f"no host adapter for {host}")
+    return adapter
+
+
+def scrub(text, token=None):
+    """`text` with the token's value (GIT_HOST_TOKEN) replaced by ***."""
+    token = token if token is not None else os.environ.get(TOKEN_ENV, "")
+    if token:
+        text = text.replace(token, "***")
+    return text
+
+
+def read_fact(adapter, repository, fact, scope):
+    """Ask `adapter` for one fact; never raises."""
+    if isinstance(adapter, Unknown):
+        return adapter
+    reader = adapter.get(fact)
+    if reader is None:
+        return Unknown(f"the host adapter cannot read {fact}")
+    try:
+        return reader(repository, scope)
+    except Exception as exc:  # an adapter's failure is an unknown, not a crash
+        return Unknown(scrub(f"the host adapter failed: {exc}"))
+
+
+# ── Gathering requirement files through git ────────────────────────────────
+
+class FetchError(Exception):
+    """A repository could not be read through git (message scrubbed)."""
+
+
+ASKPASS = """#!/bin/sh
+# Written by git-host for one fetch; removed with its directory. The token
+# is never in this file: it is read from git-host's environment.
+case "$1" in
+    Username*) echo git-host ;;
+    *) printf '%s\\n' "$GIT_HOST_TOKEN" ;;
+esac
+"""
+
+
+def glob_match(pattern, path):
+    """Whether a repository path matches a requirements glob: `*` (and `?`,
+    `[...]`) match within one path segment, as fnmatch per segment."""
+    pattern_parts = pattern.strip("/").split("/")
+    path_parts = path.split("/")
+    return len(pattern_parts) == len(path_parts) and all(
+        fnmatch.fnmatchcase(part, pat)
+        for part, pat in zip(path_parts, pattern_parts))
+
+
+# Variables that would point git at another repository than the temporary
+# one (set when git-host runs inside a git hook, say).
+GIT_PLACE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+             "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+             "GIT_NAMESPACE", "GIT_PREFIX", "GIT_ASKPASS")
+
+# Lines git adds to every failed fetch; dropped from the reason.
+GIT_BOILERPLATE = ("Please make sure you have the correct access rights",
+                   "and the repository exists.")
+
+
+def git_message(stderr):
+    """git's error output as one line: its lines joined, boilerplate out."""
+    lines = [line.strip() for line in stderr.splitlines()]
+    return "; ".join(line for line in lines
+                     if line and line not in GIT_BOILERPLATE)
+
+
+class Fetched:
+    """A repository's default branch, fetched at depth 1 into a temporary
+    bare repository outside any other (removed by close())."""
+
+    def __init__(self, url):
+        self.url = url
+        self.tmp = tempfile.mkdtemp(prefix="git-host-")
+        self.git_dir = os.path.join(self.tmp, "repo.git")
+        env = {k: v for k, v in os.environ.items() if k not in GIT_PLACE}
+        env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(self.tmp)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        if os.environ.get(TOKEN_ENV):
+            askpass = os.path.join(self.tmp, "askpass")
+            with open(askpass, "w") as f:
+                f.write(ASKPASS)
+            os.chmod(askpass, 0o700)
+            env["GIT_ASKPASS"] = askpass
+        self.env = env
+        try:
+            self._git("init", "--bare", "--quiet", self.git_dir,
+                      git_dir=False)
+            self._git("-c", "protocol.ext.allow=never", "fetch", "--quiet",
+                      "--depth", "1", "--no-tags", "--end-of-options", url,
+                      "HEAD")
+        except FetchError:
+            self.close()
+            raise
+
+    def _git(self, *args, git_dir=True):
+        cmd = ["git"] + ([f"--git-dir={self.git_dir}"] if git_dir else [])
+        result = subprocess.run(cmd + list(args), cwd=self.tmp, env=self.env,
+                                capture_output=True, check=False)
+        if result.returncode != 0:
+            message = git_message(result.stderr.decode(errors="replace"))
+            raise FetchError(scrub(message or
+                                   f"git exited {result.returncode}"))
+        return result.stdout
+
+    def paths(self):
+        out = self._git("ls-tree", "-r", "-z", "--name-only", "FETCH_HEAD")
+        return [p for p in out.decode(errors="replace").split("\0") if p]
+
+    def read(self, path):
+        return self._git("cat-file", "blob", f"FETCH_HEAD:{path}").decode(
+            errors="replace")
+
+    def close(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def _label(text, path):
+    """The source label of a requirements file: its tool's name and path."""
+    try:
+        tool = json.loads(text).get("tool")
+    except (ValueError, AttributeError):
+        tool = None
+    return f"{tool} ({path})" if isinstance(tool, str) and tool else path
+
+
+def gather(repository, globs):
+    """Read every requirements file of a repository matching `globs`.
+
+    Returns (requirements, errors): the files that loaded, and a message per
+    invalid file. Raises FetchError when the repository cannot be read.
+    """
+    fetched = Fetched(repository.url)
+    try:
+        found, errors = [], []
+        for path in fetched.paths():
+            if not any(glob_match(g, path) for g in globs):
+                continue
+            text = fetched.read(path)
+            try:
+                found.append(load_requirements(text, _label(text, path)))
+            except FormatError as exc:
+                errors.append(str(exc))
+        return found, errors
+    finally:
+        fetched.close()
+
+
+# ── Comparison ──────────────────────────────────────────────────────────────
+
+MET = "met"
+DIFFERS = "differs"
+UNKNOWN = "unknown"
+CONFLICT = "conflict"
+
+EQUALITY_FORMS = (BOOLEAN, VISIBILITY, COUNT, METHODS, WHO)
+
+
+@dataclass
+class Result:
+    fact: str
+    scope: object
+    outcome: str
+    expected: object
+    sources: list           # [Statement, ...]: who stated it
+    found: object = None
+    reason: str = None
+    exactly: bool = False
+
+    def to_json(self):
+        out = {"fact": self.fact, "scope": self.scope,
+               "outcome": self.outcome}
+        if self.outcome == CONFLICT:
+            out["expected"] = self.expected
+        else:
+            out["expected"] = _json_expected(self.sources[0])
+        out["found"] = self.found
+        if self.outcome == CONFLICT:
+            out["sources"] = [{"source": s.source, "why": s.why,
+                               "expected": _json_expected(s)}
+                              for s in self.sources]
+        else:
+            out["sources"] = [{"source": s.source, "why": s.why}
+                              for s in self.sources]
+        out["reason"] = self.reason
+        return out
+
+
+def _json_expected(statement):
+    if statement.fact == "branch.required_statuses":
+        return {"is": statement.expected, "exactly": statement.exactly}
+    return statement.expected
+
+
+def _same(a, b):
+    return a.expected == b.expected and a.exactly == b.exactly
+
+
+def conflicts(statements):
+    """Whether same-scope statements (distinct ones) cannot all hold."""
+    form = FACTS[statements[0].fact].value
+    if form in EQUALITY_FORMS:
+        return len({json.dumps(s.expected) for s in statements}) > 1
+    if form == TAG_RULE:
+        seen = {}
+        for s in statements:
+            for key, value in s.expected.items():
+                if seen.setdefault(key, value) != value:
+                    return True
+        return False
+    # STATUSES: an exact list lacking a status another statement requires.
+    for exact in (s for s in statements if s.exactly):
+        for other in statements:
+            if set(other.expected) - set(exact.expected):
+                return True
+    return False
+
+
+def met(statement, found):
+    form = FACTS[statement.fact].value
+    if form in (METHODS, WHO):
+        return isinstance(found, (list, set, tuple)) and \
+            set(found) == set(statement.expected)
+    if form == STATUSES:
+        if not isinstance(found, (list, set, tuple)):
+            return False
+        if statement.exactly:
+            return set(found) == set(statement.expected)
+        return set(statement.expected) <= set(found)
+    if form == TAG_RULE:
+        return isinstance(found, dict) and all(
+            found.get(k) == v for k, v in statement.expected.items())
+    if form == COUNT:
+        return type(found) is int and found == statement.expected
+    return found == statement.expected and type(found) is \
+        type(statement.expected)
+
+
+def _neutral(found):
+    """A found value as JSON can carry it (sets as sorted lists)."""
+    if isinstance(found, (set, frozenset, tuple)):
+        return sorted(found)
+    return found
+
+
+def compare(repository, statements, adapter, unreadable=None):
+    """Compare a repository's statements with its host's facts.
+
+    Statements are grouped by fact and scope (the same pattern string, the
+    same secret name); identical statements are compared once, with every
+    source listed; statements that cannot all hold are one conflict, not
+    compared. `unreadable` (a reason) makes every comparison unknown without
+    asking the adapter. Returns the results in statement order.
+    """
+    groups = {}
+    for s in statements:
+        groups.setdefault((s.fact, s.scope), []).append(s)
+    facts = {}
+    results = []
+    for (fact, scope), group in groups.items():
+        distinct = []   # [[statement, ...]] identical statements together
+        for s in group:
+            for same in distinct:
+                if _same(same[0], s):
+                    same.append(s)
+                    break
+            else:
+                distinct.append([s])
+        if len(distinct) > 1 and conflicts([d[0] for d in distinct]):
+            results.append(Result(
+                fact, scope, CONFLICT, sources=group,
+                expected=[_json_expected(d[0]) for d in distinct],
+                reason="these statements cannot all hold"))
+            continue
+        for same in distinct:
+            first = same[0]
+            if unreadable is not None:
+                results.append(Result(fact, scope, UNKNOWN, first.expected,
+                                      same, reason=unreadable,
+                                      exactly=first.exactly))
+                continue
+            if (fact, scope) not in facts:
+                facts[(fact, scope)] = read_fact(adapter, repository, fact,
+                                                 scope)
+            found = facts[(fact, scope)]
+            if isinstance(found, Unknown):
+                results.append(Result(fact, scope, UNKNOWN, first.expected,
+                                      same, reason=found.reason,
+                                      exactly=first.exactly))
+                continue
+            found = _neutral(found)
+            outcome = MET if met(first, found) else DIFFERS
+            results.append(Result(fact, scope, outcome, first.expected, same,
+                                  found=found, exactly=first.exactly))
+    return results
+
+
+# ── The check ───────────────────────────────────────────────────────────────
+
+@dataclass
+class RepositoryReport:
+    repository: Repository
+    results: list
+    notes: list
+    errors: list
+
+    def to_json(self):
+        return {"name": self.repository.name, "url": self.repository.url,
+                "results": [r.to_json() for r in self.results],
+                "notes": self.notes, "errors": self.errors}
+
+
+def applies(statement, repository):
+    return statement.repositories is None or \
+        repository.name in statement.repositories
+
+
+def check_repository(policy, repository):
+    """Gather, join and compare for one repository."""
+    own = [s for s in policy.statements if applies(s, repository)]
+    notes, errors = [], []
+    try:
+        gathered, errors = gather(repository, policy.requirements)
+    except FetchError as exc:
+        reason = f"the repository could not be fetched: {exc}"
+        notes.append(f"its requirement files could not be gathered: {exc}")
+        return RepositoryReport(
+            repository, compare(repository, own, None, unreadable=reason),
+            notes, errors)
+    statements = [s for req in gathered for s in req.statements] + own
+    if not gathered:
+        notes.append("no requirement file matched " +
+                     ", ".join(policy.requirements or ["(no paths)"]))
+    adapter = adapter_for(repository.url)
+    return RepositoryReport(repository,
+                            compare(repository, statements, adapter),
+                            notes, errors)
+
+
+def exit_code(reports):
+    outcomes = {r.outcome for rep in reports for r in rep.results}
+    if any(rep.errors for rep in reports):
+        return EXIT_USAGE
+    if outcomes & {DIFFERS, CONFLICT}:
+        return EXIT_FINDING
+    if UNKNOWN in outcomes:
+        return EXIT_UNKNOWN
+    return EXIT_OK
+
+
+def _value(value):
+    return json.dumps(value)
+
+
+def _scope_text(result):
+    if result.scope is None:
+        return result.fact
+    if result.fact == "secret.present":
+        return f"{result.fact} {json.dumps(result.scope)}"
+    return f"{result.fact} {result.scope}"
+
+
+def render_text(reports):
+    lines = []
+    for rep in reports:
+        lines.append(f"{rep.repository.name} ({rep.repository.url})")
+        for err in rep.errors:
+            lines.append(f"  error     {err}")
+        for note in rep.notes:
+            lines.append(f"  note      {note}")
+        for r in rep.results:
+            head = f"  {r.outcome:<9} {_scope_text(r)}"
+            if r.outcome == MET:
+                lines.append(f"{head}: {_value(_json_expected(r.sources[0]))}")
+            elif r.outcome == UNKNOWN:
+                lines.append(f"{head}: {r.reason}")
+                for s in r.sources:
+                    lines.append(f"      source:   {s.source}")
+            elif r.outcome == DIFFERS:
+                lines.append(head)
+                lines.append("      expected: "
+                             f"{_value(_json_expected(r.sources[0]))}")
+                lines.append(f"      found:    {_value(r.found)}")
+                for s in r.sources:
+                    lines.append(f"      source:   {s.source}")
+                    lines.append(f"      why:      {s.why}")
+            else:
+                lines.append(f"{head}: {r.reason}")
+                for s in r.sources:
+                    lines.append("      expected: "
+                                 f"{_value(_json_expected(s))}")
+                    lines.append(f"      source:   {s.source}")
+                    lines.append(f"      why:      {s.why}")
+        if not rep.results and not rep.errors:
+            lines.append("  (nothing is stated about this repository)")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_check(args):
+    try:
+        policy = load_policy(args.file)
+    except FormatError as exc:
+        return _fail(args, str(exc))
+    repositories = list(policy.repositories.values())
+    if args.repository is not None:
+        if args.repository not in policy.repositories:
+            return _fail(args, f"no repository named "
+                               f"{json.dumps(args.repository)} in "
+                               f"{policy.source}")
+        repositories = [policy.repositories[args.repository]]
+    reports = [check_repository(policy, repo) for repo in repositories]
+    code = exit_code(reports)
+    if args.json:
+        print(scrub(json.dumps({"format": FORMAT,
+                                "repositories": [r.to_json()
+                                                 for r in reports],
+                                "exit": code}, indent=2)))
+    else:
+        sys.stdout.write(scrub(render_text(reports)))
+    return code
+
+
+def _fail(args, message):
+    """A file or the command line is wrong: exit 2, with --json as an
+    object too."""
+    message = scrub(message)
+    print(f"git-host: {message}", file=sys.stderr)
+    if args.json:
+        print(json.dumps({"format": FORMAT, "repositories": [],
+                          "error": message, "exit": EXIT_USAGE}, indent=2))
+    return EXIT_USAGE
+
+
+# --- host adapter: GitHub ---
+# --- end host adapter ---
+
+
 # ── Command line ────────────────────────────────────────────────────────────
 
 EPILOG = """\
@@ -473,8 +966,26 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="store_true",
                         help="print the version and exit")
-    parser.add_subparsers(dest="command", metavar="command",
-                          parser_class=_Parser)
+    commands = parser.add_subparsers(dest="command", metavar="command",
+                                     parser_class=_Parser)
+    check = commands.add_parser(
+        "check", help="report where each covered repository's host differs "
+                      "from what its tools require and the policy says",
+        description="For each repository the policy covers: gather its "
+                    "installed tools' requirement files through git, join "
+                    "them with the policy's statements, read the host's "
+                    "facts and report each statement as met, differs, "
+                    "unknown or conflict. Reads only; writes nothing to any "
+                    f"repository or host. {TOKEN_ENV}, when set, is used to "
+                    "read private repositories and the host.",
+        epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    check.add_argument("--file", default=POLICY_FILE,
+                       help=f"the policy file (default: {POLICY_FILE})")
+    check.add_argument("--repository", metavar="NAME",
+                       help="check only this covered repository")
+    check.add_argument("--json", action="store_true",
+                       help='print one JSON object ("format": 1)')
+    check.set_defaults(func=cmd_check)
     return parser
 
 
@@ -492,7 +1003,7 @@ def main(argv=None):
     if args.command is None:
         parser.print_help(sys.stderr)
         return EXIT_USAGE
-    return EXIT_OK  # pragma: no cover - no subcommand is registered yet
+    return args.func(args)
 
 
 if __name__ == "__main__":
