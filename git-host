@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""git-host - what a repository requires of the place it is hosted.
+
+A tool says what it requires of its host (git-host.requires.json, shipped at
+the tool's root); an owner says what they have chosen for their repositories
+(git-host.json, kept in a private workspace). `git-host check` reads the host
+through one adapter per platform and reports each difference, and each fact
+it could not read as unknown. One file, the Python standard library and the
+git CLI only.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# Exit codes (the table is in the README and in --help).
+EXIT_OK = 0        # everything met
+EXIT_FINDING = 1   # a difference or a conflict
+EXIT_USAGE = 2     # a file or the command line is wrong
+EXIT_UNKNOWN = 3   # facts were unknown and nothing else was found
+
+
+def tool_version():
+    """The version this checkout is: the VERSION file next to the script."""
+    try:
+        return (HERE / "VERSION").read_text().strip()
+    except OSError:
+        return "unknown"
+
+
+# ── Command line ────────────────────────────────────────────────────────────
+
+EPILOG = """\
+exit codes:
+  0  everything met
+  1  a difference or a conflict
+  2  a file or the command line is wrong
+  3  facts were unknown and nothing else was found
+"""
+
+
+class _Parser(argparse.ArgumentParser):
+    """An ArgumentParser whose errors raise instead of exiting, so main()
+    returns the exit code (2) rather than the process ending inside it."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise _UsageError()
+
+
+class _UsageError(Exception):
+    pass
+
+
+def build_parser():
+    parser = _Parser(
+        prog="git-host",
+        description="What a repository requires of the place it is hosted, "
+                    "and a check of it.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="store_true",
+                        help="print the version and exit")
+    parser.add_subparsers(dest="command", metavar="command",
+                          parser_class=_Parser)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except _UsageError:
+        return EXIT_USAGE
+    except SystemExit as exc:   # --help
+        return exc.code if isinstance(exc.code, int) else EXIT_OK
+    if args.version:
+        print(tool_version())
+        return EXIT_OK
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return EXIT_USAGE
+    return EXIT_OK  # pragma: no cover - no subcommand is registered yet
+
+
+if __name__ == "__main__":
+    sys.exit(main())
