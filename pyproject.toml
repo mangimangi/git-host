@@ -1,0 +1,25 @@
+[project]
+name = "git-host"
+description = "What a repository requires of the place it is hosted, and a check of it"
+requires-python = ">=3.11"
+dependencies = []
+dynamic = ["version"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# Line coverage of the shipped Python script, by name (it has no .py
+# extension). `patch = ["subprocess"]` (coverage 7.10+) also measures the
+# script when a test starts it as a subprocess; each process writes its own
+# data file, which ci/test.sh combines. ci/test.sh fails when the total or the
+# file is below fail_under.
+[tool.coverage.run]
+include = ["git-host"]
+patch = ["subprocess"]
+parallel = true
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
+fail_under = 99
+precision = 1
