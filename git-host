@@ -10,7 +10,9 @@ git CLI only.
 """
 
 import argparse
+import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +30,413 @@ def tool_version():
         return (HERE / "VERSION").read_text().strip()
     except OSError:
         return "unknown"
+
+
+# ── The two formats (git-host.requires.json and git-host.json) ─────────────
+
+FORMAT = 1
+REQUIREMENTS_FILE = "git-host.requires.json"
+POLICY_FILE = "git-host.json"
+
+# Scopes: what a statement about a fact names besides the fact.
+REPOSITORY = "repository"   # nothing more: the repository itself
+BRANCH = "branch"           # "pattern": a glob on the branch name
+TAG = "tag"                 # "pattern": a glob on the tag name
+SECRET = "secret"           # "name": the secret's name
+
+# Value forms: what "is" (or, for tag.protected, create/move/delete) holds.
+BOOLEAN = "boolean"
+VISIBILITY = "visibility"   # public or private
+METHODS = "methods"         # a set of merge, squash, rebase
+STATUSES = "statuses"       # a list of status names (+ "exactly")
+COUNT = "count"             # a non-negative integer
+WHO = "who"                 # a list of <kind>:<name>
+TAG_RULE = "tag-rule"       # create, move, delete: each a boolean
+
+VISIBILITIES = ("public", "private")
+MERGE_METHODS = ("merge", "squash", "rebase")
+WHO_KINDS = ("user", "team", "role", "app")
+TAG_ACTIONS = ("create", "move", "delete")
+
+
+@dataclass(frozen=True)
+class Fact:
+    name: str
+    scope: str
+    value: str
+    meaning: str
+
+
+# The vocabulary of format 1. Facts are only added within a format: a fact
+# never changes meaning or value form and is never removed.
+FACTS = {f.name: f for f in (
+    Fact("repository.visibility", REPOSITORY, VISIBILITY,
+         "public or private"),
+    Fact("merge.methods", REPOSITORY, METHODS,
+         "the set of merge methods allowed"),
+    Fact("merge.delete_source_branch", REPOSITORY, BOOLEAN,
+         "the source branch is deleted when a change request merges"),
+    Fact("merge.auto_merge_allowed", REPOSITORY, BOOLEAN,
+         "a change request may be set to merge itself once it can"),
+    Fact("branch.change_request_required", BRANCH, BOOLEAN,
+         "changes arrive only by a reviewed request, not a direct push"),
+    Fact("branch.required_statuses", BRANCH, STATUSES,
+         "the statuses that must pass before a merge"),
+    Fact("branch.up_to_date_before_merge", BRANCH, BOOLEAN,
+         "the source must hold the branch's latest commit to merge"),
+    Fact("branch.required_approvals", BRANCH, COUNT,
+         "the number of approving reviews required"),
+    Fact("branch.force_push", BRANCH, BOOLEAN, "force pushes are allowed"),
+    Fact("branch.deletion", BRANCH, BOOLEAN, "deleting the branch is allowed"),
+    Fact("branch.bypass", BRANCH, WHO,
+         "who may bypass the branch's rules; [] means nobody"),
+    Fact("tag.protected", TAG, TAG_RULE,
+         "whether creating, moving and deleting a matching tag is allowed"),
+    Fact("secret.present", SECRET, BOOLEAN,
+         "a secret of that name is available to the repository's CI"),
+    Fact("ci.may_open_change_requests", REPOSITORY, BOOLEAN,
+         "the CI runner's own token may open change requests"),
+    Fact("ci.schedules_enabled", REPOSITORY, BOOLEAN,
+         "scheduled CI runs are enabled"),
+)}
+
+STATEMENT_KEYS = ("fact", "why")
+
+
+class FormatError(Exception):
+    """A requirements or policy file is invalid (exit code 2).
+
+    The message names the file (its source label), the statement (index and
+    fact) when there is one, and what is wrong.
+    """
+
+    exit_code = EXIT_USAGE
+
+    def __init__(self, source, problem, where=None):
+        self.source = source
+        self.where = where
+        self.problem = problem
+        prefix = f"{source}: {where}: " if where else f"{source}: "
+        super().__init__(prefix + problem)
+
+
+@dataclass
+class Statement:
+    """One statement about one fact, from a requirements file or the policy.
+
+    `scope` is the pattern (branch and tag facts), the secret's name
+    (secret.present) or None (repository facts). `expected` is the value
+    stated, in the vocabulary's neutral form: a boolean, a string, an
+    integer, a sorted list (merge.methods, branch.bypass), a list in the
+    file's order (branch.required_statuses, with `exactly` beside it), or a
+    dict of the create/move/delete keys stated (tag.protected).
+    """
+    fact: str
+    scope: object
+    expected: object
+    why: str
+    source: str
+    exactly: bool = False
+    repositories: object = None   # policy only: names it is limited to
+
+
+@dataclass
+class Requirements:
+    tool: str
+    statements: list
+    source: str
+
+
+@dataclass
+class Repository:
+    name: str
+    url: str
+
+
+@dataclass
+class Policy:
+    repositories: dict          # name -> Repository, in the file's order
+    requirements: list          # path globs relative to a repository's root
+    statements: list
+    source: str
+    path: object = None
+
+
+def _describe(value):
+    """A short description of a JSON value's type, for messages."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "a list"
+    return "an object"
+
+
+def _is_bool(value):
+    return isinstance(value, bool)
+
+
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0
+
+
+def _is_text(value):
+    return isinstance(value, str) and value != ""
+
+
+def _check_value(fact, key, value, fail):
+    """Check `value` (the statement's `key`) against the fact's form and
+    return it in the neutral form."""
+    form = fact.value
+    if form == BOOLEAN:
+        if not _is_bool(value):
+            fail(f'"{key}" must be true or false, not {_describe(value)}')
+        return value
+    if form == VISIBILITY:
+        if value not in VISIBILITIES or not isinstance(value, str):
+            fail(f'"{key}" must be one of {", ".join(VISIBILITIES)}, '
+                 f"not {json.dumps(value)}")
+        return value
+    if form == COUNT:
+        if not _is_count(value):
+            fail(f'"{key}" must be a non-negative whole number, '
+                 f"not {json.dumps(value)}")
+        return value
+    if not isinstance(value, list):
+        fail(f'"{key}" must be a list, not {_describe(value)}')
+    if form == METHODS:
+        for item in value:
+            if item not in MERGE_METHODS or not isinstance(item, str):
+                fail(f'"{key}" may hold only {", ".join(MERGE_METHODS)}, '
+                     f"not {json.dumps(item)}")
+        if len(set(value)) != len(value):
+            fail(f'"{key}" names a merge method more than once')
+        return sorted(value)
+    if form == STATUSES:
+        for item in value:
+            if not _is_text(item):
+                fail(f'"{key}" must be a list of status names (non-empty '
+                     f"strings), not one holding {json.dumps(item)}")
+        return list(value)
+    # WHO
+    for item in value:
+        kind, sep, name = item.partition(":") if isinstance(item, str) \
+            else ("", "", "")
+        if not sep or kind not in WHO_KINDS or not name:
+            fail(f'"{key}" must be a list of <kind>:<name> with kind one of '
+                 f'{", ".join(WHO_KINDS)}, not one holding {json.dumps(item)}')
+    return sorted(set(value))
+
+
+def _statement(raw, index, list_key, source, policy_names):
+    """Validate one statement (the `index`th of `list_key`) and return it.
+
+    `policy_names` is None for a requirements file, else the names of the
+    policy's repositories (a policy statement may carry "repositories").
+    """
+    where = f"{list_key}[{index}]"
+
+    def fail(problem):
+        raise FormatError(source, problem, where)
+
+    if not isinstance(raw, dict):
+        fail(f"a statement must be an object, not {_describe(raw)}")
+    if "fact" not in raw:
+        fail('"fact" is missing')
+    name = raw["fact"]
+    if not isinstance(name, str):
+        fail(f'"fact" must be a string, not {_describe(name)}')
+    fact = FACTS.get(name)
+    if fact is None:
+        fail(f"unknown fact {json.dumps(name)} (format {FORMAT} knows: "
+             f"{', '.join(FACTS)})")
+    where = f"{list_key}[{index}] ({name})"
+
+    allowed = ["fact", "why"]
+    if fact.scope in (BRANCH, TAG):
+        allowed.append("pattern")
+    if fact.scope == SECRET:
+        allowed.append("name")
+    if fact.value == TAG_RULE:
+        allowed.extend(TAG_ACTIONS)
+    else:
+        allowed.append("is")
+    if fact.value == STATUSES:
+        allowed.append("exactly")
+    if policy_names is not None:
+        allowed.append("repositories")
+    unknown = [k for k in raw if k not in allowed]
+    if unknown:
+        fail(f"unknown key{'s' if len(unknown) > 1 else ''} "
+             f"{', '.join(json.dumps(k) for k in unknown)} (allowed: "
+             f"{', '.join(allowed)})")
+
+    if "why" not in raw:
+        fail('"why" is missing: say in one sentence why this is required')
+    if not _is_text(raw["why"]):
+        fail('"why" must be a non-empty string')
+
+    scope = None
+    if fact.scope in (BRANCH, TAG):
+        if "pattern" not in raw:
+            plural = "branches" if fact.scope == BRANCH else "tags"
+            fail(f'"pattern" is missing: {name} is about the {plural} '
+                 "matching a pattern")
+        if not _is_text(raw["pattern"]):
+            fail('"pattern" must be a non-empty string')
+        scope = raw["pattern"]
+    if fact.scope == SECRET:
+        if "name" not in raw:
+            fail(f'"name" is missing: {name} is about the secret of a name')
+        if not _is_text(raw["name"]):
+            fail('"name" must be a non-empty string')
+        scope = raw["name"]
+
+    exactly = False
+    if fact.value == TAG_RULE:
+        expected = {}
+        for action in TAG_ACTIONS:
+            if action in raw:
+                expected[action] = _check_value(
+                    Fact(name, TAG, BOOLEAN, ""), action, raw[action], fail)
+        if not expected:
+            fail("state at least one of create, move, delete")
+    else:
+        if "is" not in raw:
+            fail('"is" is missing')
+        expected = _check_value(fact, "is", raw["is"], fail)
+        if "exactly" in raw:
+            if not _is_bool(raw["exactly"]):
+                fail('"exactly" must be true or false, not '
+                     f"{_describe(raw['exactly'])}")
+            exactly = raw["exactly"]
+
+    repositories = None
+    if policy_names is not None and "repositories" in raw:
+        repositories = raw["repositories"]
+        if not isinstance(repositories, list) or not all(
+                isinstance(r, str) for r in repositories):
+            fail('"repositories" must be a list of repository names')
+        for repo in repositories:
+            if repo not in policy_names:
+                fail(f"names the repository {json.dumps(repo)}, which is "
+                     'not in "repositories" at the top of the file')
+    return Statement(fact=name, scope=scope, expected=expected,
+                     why=raw["why"], source=source, exactly=exactly,
+                     repositories=repositories)
+
+
+def _parse(text, source, keys):
+    """Parse a file's text as JSON, check the top level (an object with only
+    `keys`, and "format": 1) and return the object."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise FormatError(source, f"not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise FormatError(source, "must be a JSON object, not "
+                                  f"{_describe(data)}")
+    unknown = [k for k in data if k not in keys]
+    if unknown:
+        raise FormatError(
+            source, f"unknown key{'s' if len(unknown) > 1 else ''} "
+                    f"{', '.join(json.dumps(k) for k in unknown)} at the top "
+                    f"level (allowed: {', '.join(keys)})")
+    if "format" not in data:
+        raise FormatError(source, f'"format" is missing (this version reads '
+                                  f'format {FORMAT}: "format": {FORMAT})')
+    fmt = data["format"]
+    if type(fmt) is not int or fmt != FORMAT:
+        raise FormatError(source, f"format {json.dumps(fmt)} is not "
+                                  "supported by this version (it reads "
+                                  f"format {FORMAT})")
+    for key in keys:
+        if key not in data:
+            raise FormatError(source, f'"{key}" is missing')
+    return data
+
+
+def _read(path):
+    try:
+        return Path(path).read_text()
+    except OSError as exc:
+        raise FormatError(str(path), f"cannot be read: {exc.strerror}") \
+            from None
+
+
+def _statements(data, key, source, policy_names=None):
+    raw = data[key]
+    if not isinstance(raw, list):
+        raise FormatError(source, f'"{key}" must be a list of statements, '
+                                  f"not {_describe(raw)}")
+    return [_statement(item, i, key, source, policy_names)
+            for i, item in enumerate(raw)]
+
+
+def load_requirements(path_or_text, source=None):
+    """Load and validate a requirements file (git-host.requires.json).
+
+    With `source` None, `path_or_text` is a path to read (and its source
+    label); otherwise it is the file's text (read out of git, say) and
+    `source` labels it in messages. Raises FormatError when invalid.
+    """
+    if source is None:
+        source = str(path_or_text)
+        text = _read(path_or_text)
+    else:
+        text = path_or_text
+    data = _parse(text, source, ("format", "tool", "requires"))
+    if not _is_text(data["tool"]):
+        raise FormatError(source, '"tool" must be a non-empty string')
+    return Requirements(tool=data["tool"], source=source,
+                        statements=_statements(data, "requires", source))
+
+
+def load_policy(path, text=None):
+    """Load and validate a policy file (git-host.json) at `path` (its text
+    may be given; `path` is then only the label). Raises FormatError."""
+    source = str(path)
+    if text is None:
+        text = _read(path)
+    data = _parse(text, source,
+                  ("format", "repositories", "requirements", "policy"))
+    raw_repos = data["repositories"]
+    if not isinstance(raw_repos, dict):
+        raise FormatError(source, '"repositories" must be an object of '
+                                  "name: {\"url\": ...}, not "
+                                  f"{_describe(raw_repos)}")
+    repositories = {}
+    for name, entry in raw_repos.items():
+        where = f"repositories.{name}" if name else 'repositories[""]'
+        if not name:
+            raise FormatError(source, "a repository name must not be empty",
+                              where)
+        if not isinstance(entry, dict):
+            raise FormatError(source, 'must be an object {"url": ...}, not '
+                                      f"{_describe(entry)}", where)
+        unknown = [k for k in entry if k != "url"]
+        if unknown:
+            raise FormatError(source, f"unknown key "
+                                      f"{', '.join(json.dumps(k) for k in unknown)}"
+                                      " (allowed: url)", where)
+        if not _is_text(entry.get("url")):
+            raise FormatError(source, '"url" must be a non-empty string '
+                                      "(any URL git can fetch)", where)
+        repositories[name] = Repository(name, entry["url"])
+    globs = data["requirements"]
+    if not isinstance(globs, list) or not all(_is_text(g) for g in globs):
+        raise FormatError(source, '"requirements" must be a list of path '
+                                  "globs (non-empty strings)")
+    return Policy(repositories=repositories, requirements=list(globs),
+                  statements=_statements(data, "policy", source,
+                                         list(repositories)),
+                  source=source, path=path)
 
 
 # ── Command line ────────────────────────────────────────────────────────────

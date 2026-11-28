@@ -71,6 +71,15 @@ setup() {
     [[ "$output" == "usage: git-host"* ]]
 }
 
+@test "installs the format schemas, listed in the manifest" {
+    run bash "$CHECKOUT/install.sh"
+    [ "$status" -eq 0 ]
+    same "$ROOT/templates/requires.schema" .vendored/pkg/git-host/templates/requires.schema
+    same "$ROOT/templates/policy.schema" .vendored/pkg/git-host/templates/policy.schema
+    grep -qxF .vendored/pkg/git-host/templates/requires.schema "$VENDOR_MANIFEST"
+    grep -qxF .vendored/pkg/git-host/templates/policy.schema "$VENDOR_MANIFEST"
+}
+
 @test "installs every file under templates/ at its relative path" {
     mkdir -p "$CHECKOUT/templates/sub"
     echo one > "$CHECKOUT/templates/a.schema"
