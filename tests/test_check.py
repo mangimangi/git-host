@@ -759,6 +759,7 @@ class TestReadme:
         from tests.conftest import ROOT
         text = (ROOT / "README.md").read_text()
         section = text[text.index("## git-host check"):]
+        section = section.split("\n## ", 1)[0]
         for word in ("--file", "--repository", "--json", "met", "differs",
                      "unknown", "conflict", "### Exit codes", "GIT_HOST_TOKEN",
                      '"format": 1'):

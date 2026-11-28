@@ -169,3 +169,44 @@ When set, `GIT_HOST_TOKEN` is used to read private repositories through git and 
 ### Safety
 
 The check reads only. It writes nothing to any repository and nothing to the host, only its temporary directories, which it removes. For `secret.present` it reports a name as present or absent and nothing more.
+
+## The host adapter
+
+The host is read through one adapter per platform, chosen by the host in a repository's URL. This release has one, for **GitHub** (`github.com`). It is the only platform-specific code in git-host, one clearly marked section of the script.
+
+- It has one function per fact of the vocabulary. Each fetches its fact for a repository (and a pattern or secret name) and hands it over in the vocabulary's neutral form, or says it is unknown and why. It decides nothing: comparing is the check's.
+- It reads only: it issues HTTP `GET` requests to the GitHub REST API (`api.github.com`), with the standard library, and nothing else. It is authenticated with `GIT_HOST_TOKEN` when that is set (sent as an `Authorization` header, never printed).
+- An answer saying the token may not read something (HTTP 401, 403, or 404 on a settings endpoint) makes the fact unknown, naming the permission the token needs (the table below); so do other HTTP errors, network errors and answers missing the setting. Never met, never a crash.
+- Branch and tag facts are answered from every rule GitHub holds for the pattern, whichever mechanism holds it: classic branch protection and repository rulesets (branch and tag rulesets, the organization's included). A ruleset applies when its ref conditions include the pattern verbatim (`refs/heads/<pattern>`, `refs/tags/<pattern>`), `~ALL`, or `~DEFAULT_BRANCH` for the default branch, or when the pattern is a plain name its globs match, and do not exclude it the same way; only rulesets enforced as active count. Classic protection is read for every protected branch the pattern names or matches. When several rules apply, the effective (strictest) value is reported: a change request is required if any rule requires one, required statuses are the union, required approvals the maximum, up-to-date-before-merge if any rule asks it, force push and deletion are allowed only if no rule forbids them, bypass is the union of who may bypass. When no rule applies (and the rules could be read) the host's defaults are reported: no change request required, no statuses, approvals 0, not up to date, force push and deletion allowed, nobody bypasses, tags may be created, moved and deleted. GitHub's retired tag-protection feature is not read.
+- `branch.bypass`: classic protection without "include administrators" gives `role:admin`; its pull-request bypass allowances give `user:<login>`, `team:<slug>` and `app:<slug>`. A ruleset's bypass actors give `role:admin`, `role:maintain`, `role:write` (repository roles), `role:organization-admin`, `team:<id>`, `app:<id>` (an installed app) and `app:deploy-key`.
+- `tag.protected`: a tag ruleset's `creation` rule forbids create, its `update` or `non_fast_forward` rule forbids move, its `deletion` rule forbids delete.
+- `secret.present`: the repository's Actions secrets and the organization's secrets shared with the repository both count; names only, a value is never read. The name is absent when neither lists it.
+- `ci.may_open_change_requests`: the repository's workflow permission "Allow GitHub Actions to create and approve pull requests" (`can_approve_pull_request_reviews`).
+- `ci.schedules_enabled`: true when Actions is enabled for the repository and none of its workflows is disabled for inactivity (`disabled_inactivity`, the state GitHub puts a scheduled workflow in after a period without activity).
+- `repository.visibility`: GitHub's `internal` visibility (inside an enterprise only) is reported as `private`.
+
+### Token permissions
+
+What `GIT_HOST_TOKEN` needs to read each fact, as fine-grained token repository permissions (a classic token needs `repo`, and an admin of the repository for the settings marked Administration):
+
+| Fact | What is read | Permission the token needs |
+|---|---|---|
+| `repository.visibility` | the repository | Metadata: read |
+| `merge.methods` | the repository's merge settings | Administration: read |
+| `merge.delete_source_branch` | the repository's settings | Administration: read |
+| `merge.auto_merge_allowed` | the repository's settings | Administration: read |
+| `branch.change_request_required` | branch protection and rulesets | Administration: read |
+| `branch.required_statuses` | branch protection and rulesets | Administration: read |
+| `branch.up_to_date_before_merge` | branch protection and rulesets | Administration: read |
+| `branch.required_approvals` | branch protection and rulesets | Administration: read |
+| `branch.force_push` | branch protection and rulesets | Administration: read |
+| `branch.deletion` | branch protection and rulesets | Administration: read |
+| `branch.bypass` | branch protection and rulesets' bypass actors | Administration: read |
+| `tag.protected` | tag rulesets | Metadata: read |
+| `secret.present` | secret names of the repository and those its organization shares | Secrets: read |
+| `ci.may_open_change_requests` | the workflow permissions | Administration: read |
+| `ci.schedules_enabled` | the Actions settings and the workflows' states | Administration: read and Actions: read |
+
+### Another platform
+
+Providing another platform takes one adapter with the same functions, one per fact, each returning the neutral form or unknown, registered for its host name in the same way (`ADAPTERS["<host>"] = ...`), in a section of its own. Nothing else changes: the formats, the check and the report name no platform.
