@@ -1,0 +1,3 @@
+description: 'what a repository requires of the place it is hosted, and a check of it'
+docs: [AGENTS.md, README.md, docs/]
+providers: {issues: pearls, docs: pearls}

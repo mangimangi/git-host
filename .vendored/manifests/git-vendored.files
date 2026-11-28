@@ -1,0 +1,6 @@
+.vendored/audit
+.vendored/check
+.vendored/feedback
+.vendored/install
+.vendored/lib/vendor-helpers.sh
+.vendored/remove
