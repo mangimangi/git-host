@@ -1,0 +1,7 @@
+{
+  "repo": "mangimangi/git-cicd",
+  "install_branch": "chore/install-git-cicd",
+  "protected": [
+    ".vendored/**"
+  ]
+}

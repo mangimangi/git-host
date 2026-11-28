@@ -1,0 +1,7 @@
+{
+  "repo": "mangimangi/git-semver",
+  "install_branch": "chore/install-git-semver",
+  "protected": [
+    ".vendored/**"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "version_file": "VERSION",
+  "files": [],
+  "changelog": {
+    "enabled": true
+  },
+  "bump_on": "pull_request"
+}
