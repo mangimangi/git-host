@@ -1,6 +1,10 @@
 {
   "version_file": "VERSION",
-  "files": [],
+  "files": [
+    "git-host",
+    "install.sh",
+    "templates/**"
+  ],
   "changelog": {
     "enabled": true
   },

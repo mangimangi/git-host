@@ -16,6 +16,23 @@
       ],
       "manual": false
     },
+    "test": {
+      "name": "Test",
+      "on": [
+        "open"
+      ],
+      "branches": [
+        "**"
+      ],
+      "paths": [
+        "**"
+      ],
+      "setup": "ci/setup.sh",
+      "steps": [
+        "ci/test.sh"
+      ],
+      "manual": false
+    },
     "version-check": {
       "name": "Version Check",
       "on": [
