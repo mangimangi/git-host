@@ -2,7 +2,41 @@
 
 What a repository requires of the place it is hosted, and a check of it.
 
-A tool says what it requires of its host (`git-host.requires.json`, shipped at the tool's root); an owner says what they have chosen for their repositories (`git-host.json`, kept in a private workspace); `git-host check` reads the host through one adapter per platform and reports each difference, and each fact it could not read as unknown.
+## What it is for
+
+A repository lives in git, but it is hosted somewhere, and the place it is hosted holds settings git does not: which branches take only reviewed change requests, which statuses must pass before a merge, whether a tag may move, which secrets CI can read, whether scheduled runs happen. Tools rely on those settings without git ever showing them.
+
+git-host makes them stated and checked:
+
+- **A tool states what it requires of its host**: a file `git-host.requires.json`, one statement per fact it relies on, each with a `why`.
+- **An owner states a policy**: a file `git-host.json`, which repositories it covers, where in each the installed tools' requirement files are found, and the owner's own statements.
+- **One adapter per platform reads the host.** `git-host check` gathers the requirement files of each covered repository through git, joins them with the policy, reads each fact from the host and reports, per repository and statement, whether it is met, where it differs, where two statements conflict, and what could not be read.
+
+The formats, the check and its report name no platform; only the host adapter does (see [The host adapter](#the-host-adapter)).
+
+## Publishing a tool's requirements
+
+A tool ships `git-host.requires.json` at its root, installed with the tool (for a tool vendored with git-vendored, its `install.sh` copies the file into the install directory, e.g. `.vendored/pkg/<tool>/git-host.requires.json`). That is all: the tool does not install git-host, and a repository using the tool needs nothing else. The file is public documentation of what the tool needs of its host; its format is under [The formats](#the-formats).
+
+## Running the check
+
+An owner runs the check from a private workspace of their own:
+
+1. Vendor git-host into the workspace through git-vendored (`python3 .vendored/install mangimangi/git-host`); it installs `.vendored/pkg/git-host/git-host` and the format schemas under `.vendored/pkg/git-host/templates/`.
+2. Write `git-host.json` there: the repositories it covers, the paths of their tools' requirement files (`.vendored/pkg/*/git-host.requires.json` for vendored tools) and the owner's own statements.
+3. Set `GIT_HOST_TOKEN` to a token that can read the covered repositories and their settings (see [Token permissions](#token-permissions)), and run
+
+       .vendored/pkg/git-host/git-host check
+
+   by hand, or as a CI job of the workspace (one step, `.vendored/pkg/git-host/git-host check`, with the token given as the job's secret `GIT_HOST_TOKEN`). The exit code says whether anything differs (see [Exit codes](#exit-codes)); `--json` gives the report as one object.
+
+### Where to run it
+
+Somewhere private. The report names the secrets a repository is missing, who may bypass a branch's rules and which roles can, and the token it needs can read repository settings. Run it in a private workspace, keep its output (and any CI logs of it) private, and give the token only read permissions.
+
+### It reports; it does not apply
+
+git-host has no `apply`. The check only reads: it writes nothing to any repository and nothing to the host, and the adapter issues only read requests. Changing a host's settings to match is left to the owner.
 
 ## Usage
 
