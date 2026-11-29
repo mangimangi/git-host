@@ -14,8 +14,10 @@
 # Copies from the checkout only: no platform API, no network.
 #
 # Behavior:
-#   - Installs $VENDOR_INSTALL_DIR/git-host (executable) and every file under
-#     the checkout's templates/ (when it has one) at the same relative path
+#   - Installs $VENDOR_INSTALL_DIR/git-host (executable), the checkout's
+#     VERSION beside it (when it has one; `git-host --version` prints it), and
+#     every file under the checkout's templates/ (when it has one) at the same
+#     relative path
 #   - Writes the manifest listing exactly the installed files, one path per
 #     line, as given (relative to the repository when VENDOR_INSTALL_DIR is)
 #   - Installs no workflow and writes no git-host.json
@@ -30,8 +32,12 @@ if [ ! -f "$CHECKOUT/git-host" ]; then
     exit 1
 fi
 
-# What is shipped, relative to the checkout: git-host, then templates/**.
+# What is shipped, relative to the checkout: git-host, VERSION, then
+# templates/**.
 SHIPPED=(git-host)
+if [ -f "$CHECKOUT/VERSION" ]; then
+    SHIPPED+=(VERSION)
+fi
 if [ -d "$CHECKOUT/templates" ]; then
     while IFS= read -r f; do
         SHIPPED+=("${f#"$CHECKOUT"/}")
