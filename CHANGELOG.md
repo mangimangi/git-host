@@ -2,6 +2,13 @@
 
 All notable changes to git-host are recorded here.
 
+## [0.1.2] - 2026-11-29
+
+### Changed
+- ght-269f: owner's tools merge on green, remove-vendored job, update-vendored started not scheduled, upgrade check, installed --version (#15)
+- chore: install git-dev v0.2.0, git-vendored v0.3.1 (#14)
+- chore: install git-cicd v0.5.0, git-semver v0.5.1, git-vendored v0.3.0 (#13)
+
 ## [0.1.1] - 2026-11-29
 
 ### Changed
