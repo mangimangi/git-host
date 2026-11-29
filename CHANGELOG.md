@@ -2,6 +2,18 @@
 
 All notable changes to git-host are recorded here.
 
+## [0.1.1] - 2026-11-29
+
+### Changed
+- ght-b2cd: a fact readable without a token is not unknown under a weaker token (#11)
+- chore: install git-dev v0.1.1 (#10)
+- chore: install git-vendored v0.2.3 (#9)
+- chore: install git-vendored v0.2.2 (#8)
+- chore: install git-dev v0.1.0 (#7)
+- chore: install git-semver v0.5.0, git-vendored v0.2.1 (#6)
+- chore: install git-deps v0.2.0 (#5)
+- chore: install git-cicd v0.4.2, git-semver v0.3.0, git-vendored v0.1.0 (#4)
+
 ## [Unreleased]
 
 ### Fixed
