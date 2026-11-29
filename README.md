@@ -245,3 +245,10 @@ What `GIT_HOST_TOKEN` needs to read each fact, as fine-grained token repository 
 ### Another platform
 
 Providing another platform takes one adapter with the same functions, one per fact, each returning the neutral form or unknown, registered for its host name in the same way (`ADAPTERS["<host>"] = ...`), in a section of its own. Nothing else changes: the formats, the check and the report name no platform.
+
+## This repository
+
+git-host is developed with the tools it is vendored alongside, installed under `.vendored/`. Every pull request runs the vendor check, the tests (line coverage held at 99%) and the upgrade check, which installs git-host at the commit under test in a scratch repository upgraded from each baseline and runs it there.
+
+- **Updates** of the vendored tools come as pull requests from `chore/install-<vendor>`, opened by the `update-vendored` job. The job is started, not scheduled: by the workspace's roll-out when a newer release of an installed tool exists, or by hand (vendor, version and private flag are its inputs). An update of a tool the owner owns (git-vendored, git-semver, git-cicd, git-dev) merges by itself once its checks are green; its registry says `"automerge": true`.
+- **Removing** a vendored tool is the `remove-vendored` job, started by hand with the vendor's name: it opens the removal pull request from `chore/remove-<vendor>`, which the owner merges.

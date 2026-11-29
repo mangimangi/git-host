@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# Tests of install.sh: it copies git-host and templates/** from the checkout
+# Tests of install.sh: it copies git-host, VERSION and templates/** from the checkout
 # git-vendored made (VENDOR_CHECKOUT) into the install dir and writes the
 # manifest git-vendored reads. The checkout is a local git repository made in
 # the test's own directory, and the install runs in a scratch git
@@ -14,7 +14,8 @@ g() {
             -c commit.gpgsign=false "$@"
 }
 
-# A checkout holding this repository's shipped files (git-host, templates/).
+# A checkout holding this repository's shipped files (git-host, VERSION,
+# templates/).
 make_checkout() {
     CHECKOUT="$BATS_TEST_TMPDIR/checkout"
     mkdir -p "$CHECKOUT"
@@ -39,6 +40,9 @@ same() {
 expected_manifest() {
     {
         printf '%s/git-host\n' "$1"
+        if [ -f "$CHECKOUT/VERSION" ]; then
+            printf '%s/VERSION\n' "$1"
+        fi
         if [ -d "$CHECKOUT/templates" ]; then
             (cd "$CHECKOUT" && find templates -type f) | sed "s|^|$1/|"
         fi
@@ -93,11 +97,42 @@ setup() {
     grep -qxF .vendored/pkg/git-host/templates/sub/b.json "$VENDOR_MANIFEST"
 }
 
-@test "a checkout without templates/ installs git-host alone" {
+@test "a checkout without templates/ installs git-host and VERSION alone" {
     rm -rf "$CHECKOUT/templates"
     run bash "$CHECKOUT/install.sh"
     [ "$status" -eq 0 ]
-    [ "$(cat "$VENDOR_MANIFEST")" = ".vendored/pkg/git-host/git-host" ]
+    [ "$(cat "$VENDOR_MANIFEST")" = "$(printf '%s\n' .vendored/pkg/git-host/git-host .vendored/pkg/git-host/VERSION)" ]
+}
+
+@test "installs VERSION beside git-host, listed in the manifest" {
+    run bash "$CHECKOUT/install.sh"
+    [ "$status" -eq 0 ]
+    same "$ROOT/VERSION" .vendored/pkg/git-host/VERSION
+    grep -qxF .vendored/pkg/git-host/VERSION "$VENDOR_MANIFEST"
+    [ ! -x .vendored/pkg/git-host/VERSION ]
+}
+
+@test "the installed git-host --version prints the version it was installed at" {
+    echo 9.8.7 > "$CHECKOUT/VERSION"
+    run bash "$CHECKOUT/install.sh" 9.8.7
+    [ "$status" -eq 0 ]
+    ln -sf "$(PATH=/usr/local/bin:/usr/bin:/bin command -v python3)" "$SYSBIN/python3"
+    run .vendored/pkg/git-host/git-host --version
+    [ "$status" -eq 0 ]
+    [ "$output" = 9.8.7 ]
+    # Run from elsewhere, it still reads the VERSION beside it.
+    mkdir elsewhere
+    cd elsewhere
+    run ../.vendored/pkg/git-host/git-host --version
+    [ "$output" = 9.8.7 ]
+}
+
+@test "a checkout without VERSION installs none" {
+    rm "$CHECKOUT/VERSION"
+    run bash "$CHECKOUT/install.sh"
+    [ "$status" -eq 0 ]
+    [ ! -e .vendored/pkg/git-host/VERSION ]
+    ! grep -qxF .vendored/pkg/git-host/VERSION "$VENDOR_MANIFEST"
 }
 
 @test "VENDOR_INSTALL_DIR defaults to .vendored/pkg/git-host" {

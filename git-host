@@ -34,7 +34,8 @@ EXIT_UNKNOWN = 3   # facts were unknown and nothing else was found
 
 
 def tool_version():
-    """The version this checkout is: the VERSION file next to the script."""
+    """The version this is: the VERSION file next to the script, in a
+    checkout and once installed (install.sh installs it beside git-host)."""
     try:
         return (HERE / "VERSION").read_text().strip()
     except OSError:

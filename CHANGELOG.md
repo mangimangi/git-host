@@ -17,6 +17,7 @@ All notable changes to git-host are recorded here.
 ## [Unreleased]
 
 ### Fixed
+- An installed git-host's --version prints the version it was installed at, not "unknown": install.sh installs VERSION beside git-host (and the manifest lists it), where --version reads it
 - A fact readable without a token is no longer unknown when the token sent may see less: merge.methods, merge.delete_source_branch and merge.auto_merge_allowed, which the host leaves out of its answer to a token without the permission they need, are read once more without the token (GET, no token sent) and reported as with no token at all. Only when neither read shows them (a private repository) are they unknown, naming the permission
 
 ## [0.1.0] - 2026-11-28
