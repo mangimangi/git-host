@@ -44,16 +44,23 @@ DEFAULT_ROUTES = {
 class FakeAPI:
     """A transport answering from fixtures. routes: path (relative to the
     repository's API address) -> fixture name, a JSON value, or (status,
-    fixture name or value or bytes). Unrouted paths answer 404."""
+    fixture name or value or bytes). Unrouted paths answer 404.
+    anonymous: the same, for a request carrying no Authorization header;
+    a path it does not hold is answered from routes."""
 
     def __init__(self):
         self.routes = dict(DEFAULT_ROUTES)
+        self.anonymous = {}
         self.requests = []
 
     def __call__(self, url, headers):
         self.requests.append((url, dict(headers)))
         assert url.startswith(BASE), url
-        answer = self.routes.get(url[len(BASE):], (404, "not_found"))
+        path = url[len(BASE):]
+        routes = self.routes
+        if "Authorization" not in headers and path in self.anonymous:
+            routes = self.anonymous
+        answer = routes.get(path, (404, "not_found"))
         if isinstance(answer, Exception):
             raise answer
         status, body = answer if isinstance(answer, tuple) else (200, answer)
@@ -505,6 +512,117 @@ class TestUnknown:
         api.routes["/actions/secrets?per_page=100&page=2"] = {
             "secrets": [{"name": "LAST"}]}
         assert read("secret.present", "LAST") is True
+
+
+# ── A weaker token: facts anyone may read ──────────────────────────────────
+
+MERGE_FACTS = {"merge.methods": ["squash"],
+               "merge.delete_source_branch": True,
+               "merge.auto_merge_allowed": True}
+NEED = ("it needs Administration: read")
+
+
+@pytest.fixture
+def weaker(api, monkeypatch):
+    """A public repository read with a token lacking Administration: read:
+    the authenticated answer leaves the settings out, the tokenless one
+    (recorded shape) carries them."""
+    monkeypatch.setenv("GIT_HOST_TOKEN", "tok_SECRET_weaker")
+    api.routes[""] = "repo_weaker_token"
+    api.anonymous[""] = "repo_anonymous"
+    return api
+
+
+class TestWeakerToken:
+    @pytest.mark.parametrize("fact", list(MERGE_FACTS))
+    def test_no_token_reads_the_settings(self, api, fact):
+        api.routes[""] = "repo_anonymous"
+        assert read(fact) == MERGE_FACTS[fact]
+
+    @pytest.mark.parametrize("fact", list(MERGE_FACTS))
+    def test_a_weaker_token_reads_the_same(self, weaker, fact):
+        assert read(fact) == MERGE_FACTS[fact]
+
+    def test_the_fallback_read_carries_no_token(self, weaker):
+        for fact in MERGE_FACTS:
+            read(fact)
+        assert [u for u, _ in weaker.requests] == [BASE, BASE]
+        first, fallback = (h for _, h in weaker.requests)
+        assert first["Authorization"] == "Bearer tok_SECRET_weaker"
+        assert "Authorization" not in fallback
+        assert all("tok_SECRET" not in v for v in fallback.values())
+
+    def test_a_full_answer_needs_no_fallback(self, api, monkeypatch):
+        monkeypatch.setenv("GIT_HOST_TOKEN", "tok_SECRET_weaker")
+        for fact in MERGE_FACTS:
+            assert read(fact) == MERGE_FACTS[fact]
+        assert len(api.requests) == 1
+
+    def test_no_token_makes_no_second_read(self, api):
+        api.routes[""] = "repo_weaker_token"
+        assert isinstance(read("merge.methods"), git_host.Unknown)
+        assert len(api.requests) == 1
+
+    @pytest.mark.parametrize("fact,key", [
+        ("merge.methods", "allow_merge_commit"),
+        ("merge.delete_source_branch", "delete_branch_on_merge"),
+        ("merge.auto_merge_allowed", "allow_auto_merge")])
+    @pytest.mark.parametrize("anonymous", [
+        (404, "not_found"),           # a private repository: not seen at all
+        "repo_weaker_token",          # seen, but without the setting
+        (500, b"oops"),
+        (200, b"<html>"),
+        [],
+        urllib.error.URLError("no route to host")])
+    def test_neither_read_shows_it(self, weaker, fact, key, anonymous):
+        weaker.anonymous[""] = anonymous
+        got = read(fact)
+        assert got == git_host.Unknown(
+            f"the token may not read the repository's {key} setting (it is "
+            f"not in the answer): {NEED}")
+        assert readme_needs()[fact] == "Administration: read"
+
+    def test_a_private_repository_stays_unknown(self, api, monkeypatch):
+        monkeypatch.setenv("GIT_HOST_TOKEN", "tok_SECRET_weaker")
+        api.routes[""] = "repo_read_only"
+        assert read("merge.methods") == git_host.Unknown(
+            "the token may not read the repository's allow_merge_commit "
+            "setting (it is not in the answer): it needs Administration: "
+            "read")
+        assert read("repository.visibility") == "private"
+
+    def test_only_get_and_no_token_on_the_fallback(self, monkeypatch):
+        """Through the real transport: every request a GET, and the
+        tokenless one without an Authorization header."""
+        fake = FakeAPI()
+        fake.routes[""] = "repo_weaker_token"
+        fake.anonymous[""] = "repo_anonymous"
+        seen = []
+
+        class Response(io.BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def urlopen(request, timeout=None):
+            headers = dict(request.header_items())
+            seen.append((request.get_method(), headers))
+            assert request.data is None
+            return Response(fake(request.full_url, headers)[1])
+
+        monkeypatch.setenv("GIT_HOST_TOKEN", "tok_SECRET_weaker")
+        monkeypatch.setattr(git_host.urllib.request, "urlopen", urlopen)
+        monkeypatch.setattr(git_host, "_GITHUB_CLIENTS", {})
+        for fact in MERGE_FACTS:
+            assert read(fact) == MERGE_FACTS[fact]
+        assert [m for m, _ in seen] == ["GET", "GET"]
+        # urllib capitalizes header names as "Authorization".
+        assert "Authorization" in seen[0][1]
+        assert "Authorization" not in seen[1][1]
 
 
 # ── Token and read-only ─────────────────────────────────────────────────────
