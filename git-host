@@ -997,19 +997,21 @@ class GitHub:
                 f"{repository.url} does not name an owner and a repository")
         self.base = f"{GITHUB_API}/repos/{path}"
 
-    def get(self, path, what, fact, ok_404=False):
+    def get(self, path, what, fact, ok_404=False, anonymous=False):
         """GET one API path (relative to the repository); the parsed JSON.
 
         A 401, 403 or 404 means the token may not read it (unless `ok_404`:
         a 404 is then a GitHubNotFound carrying the answer's message); any
-        other failure is unknown too, with a reason.
+        other failure is unknown too, with a reason. `anonymous`: read it
+        as anyone would, without the token.
         """
         url = path if path.startswith("https://") else self.base + path
-        if url not in self.cache:
+        key = (url, anonymous)
+        if key not in self.cache:
             headers = {"Accept": "application/vnd.github+json",
                        "X-GitHub-Api-Version": "2022-11-28",
                        "User-Agent": "git-host"}
-            token = os.environ.get(TOKEN_ENV)
+            token = None if anonymous else os.environ.get(TOKEN_ENV)
             if token:
                 headers["Authorization"] = f"Bearer {token}"
             try:
@@ -1019,8 +1021,8 @@ class GitHub:
                 raise _GitHubUnknown(scrub(
                     f"the host could not be reached reading {what}: "
                     f"{reason}")) from None
-            self.cache[url] = (status, body)
-        status, body = self.cache[url]
+            self.cache[key] = (status, body)
+        status, body = self.cache[key]
         if status == 404 and ok_404:
             return GitHubNotFound(_github_message(body))
         if status in (401, 403, 404):
@@ -1053,8 +1055,8 @@ class GitHub:
                 break
         return items
 
-    def repo(self, fact):
-        data = self.get("", "the repository", fact)
+    def repo(self, fact, anonymous=False):
+        data = self.get("", "the repository", fact, anonymous=anonymous)
         if not isinstance(data, dict):
             raise _GitHubUnknown("the host's answer reading the repository "
                                  "is not an object")
@@ -1119,7 +1121,18 @@ GITHUB_ADAPTER = {}
 
 
 def _setting(client, fact, key):
+    """A repository setting from the repository's answer. The host shows a
+    public repository's settings to anyone but leaves them out of its answer
+    to a token that may see less (one without the permission GITHUB_NEEDS
+    names), so when the token's answer lacks the setting it is read once
+    more without the token; only when neither answer carries it is it
+    unknown. A private repository is not seen without a token at all."""
     data = client.repo(fact)
+    if not isinstance(data.get(key), bool) and os.environ.get(TOKEN_ENV):
+        try:
+            data = client.repo(fact, anonymous=True)
+        except _GitHubUnknown:
+            data = {}
     if not isinstance(data.get(key), bool):
         raise _GitHubUnknown(
             f"the token may not read the repository's {key} setting (it is "

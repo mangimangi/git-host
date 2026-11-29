@@ -69,3 +69,10 @@ def test_says_where_to_run_it():
     section = section[:section.index("\n### ", 1)]
     for word in ("private", "secrets", "bypass", "roles", "token"):
         assert word in section
+
+
+def test_the_adapter_section_says_a_tokenless_fact_is_read_that_way():
+    section = TEXT[TEXT.index("\n## The host adapter\n"):]
+    section = section[:section.index("\n### Token permissions")]
+    assert ("A fact readable without a token is read that way when the "
+            "token sent cannot see it.") in section
